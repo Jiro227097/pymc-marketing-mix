@@ -123,6 +123,30 @@ def deltas(spend, params):
     return grid, np.column_stack([plan(v) - reference for v in grid])
 
 
+def plan_support(train_spend, grid):
+    """A two-channel extrapolation screen, conditional on the training prefix."""
+    from scipy.spatial import ConvexHull
+
+    points = train_spend[:, 1:3]
+    observed = points[:, 0] - points[:, 1]
+    plans = np.column_stack([grid, 80-np.asarray(grid)])
+    gap = plans[:, 0] - plans[:, 1]
+    in_range = (gap >= observed.min()) & (gap <= observed.max())
+    faces = ConvexHull(points).equations
+    inside = (plans @ faces[:, :2].T + faces[:, 2] <= 1e-9).all(axis=1)
+    return np.column_stack([plans, gap, in_range, inside])
+
+
+def indexed_draws(idata, posterior, draws):
+    """Align sampler flags with chain-major parameter rows using xarray coordinates."""
+    flags = idata.sample_stats.diverging.stack(sample_id=("chain", "draw"))
+    if not flags.indexes["sample_id"].equals(posterior.indexes["sample_id"]):
+        raise ValueError("Sampler and posterior chain/draw coordinates differ")
+    if not np.isin(flags.values, (0, 1)).all():
+        raise ValueError("Invalid divergence flag")
+    return np.column_stack([flags.chain.values, flags.draw.values, flags.values, draws])
+
+
 def train_fold(spend, y, cut, prior, cores, original=False):
     print(f"Training weeks [0,{cut}), scale {prior}", flush=True)
     idata = sample(spend[:cut], y[:cut], prior, cores, original)
@@ -156,7 +180,7 @@ def train_fold(spend, y, cut, prior, cores, original=False):
                       np.abs(prediction[cut:] - target) < np.abs(linear[cut:cut + TEST] - target)
                   )))
     print(json.dumps(report, allow_nan=False), flush=True)
-    return report, prediction, draws, params, low, high
+    return report, prediction, indexed_draws(idata, p, draws), params, low, high
 
 
 def save_csv(path, data, names):
@@ -180,7 +204,9 @@ def run(out, backtest=False, cores=2, generate_only=False, original=False):
         return
     seasonal, _ = baselines(spend, y, TRAIN)
     grid, truth = deltas(spend, TRUE_PARAMETERS)
-    report = dict(train=TRAIN, test=TEST, allocation=grid, trueDelta=truth[0].round(5).tolist(),
+    save_csv(out / "support.csv", plan_support(spend[:TRAIN], grid),
+             ["video", "social", "gap", "in_gap_range", "in_hull"])
+    report = dict(schema=2, train=TRAIN, test=TEST, allocation=grid, trueDelta=truth[0].round(5).tolist(),
                   corr=float(np.corrcoef(spend[:TRAIN, 1:].T)[0, 1]), fits=[])
     plan_values = [grid, 80 - np.array(grid), report["trueDelta"]]
     plan_names = ["video", "social", "truth"]
@@ -192,7 +218,7 @@ def run(out, backtest=False, cores=2, generate_only=False, original=False):
         result, pred, draws, params, lo, hi = train_fold(spend, y, cut, prior, cores, original)
         folds.append(result)
         tag = str(prior) if cut == TRAIN else f"{prior}-cut{cut}"
-        save_csv(out / f"draws-{tag}.csv", draws, DRAW_NAMES)
+        save_csv(out / f"draws-{tag}.csv", draws, ["chain", "draw", "diverging", *DRAW_NAMES])
         intervals.extend(zip([cut] * TEST, [prior] * TEST, range(cut, cut + TEST),
                              pred[cut:], lo, hi, y[cut:cut + TEST]))
         if cut != TRAIN:
@@ -211,12 +237,12 @@ def run(out, backtest=False, cores=2, generate_only=False, original=False):
     save_csv(out / "intervals.csv", intervals, ["cut", "prior", "week0", "estimate", "q05", "q95", "actual"])
     save_json(out / "mmm.json", report)
     save_json(out / "run.json", dict(
-        seed=SEED, chains=CHAINS, draws=DRAWS, tune=WARMUP, folds=folds,
+        schema=2, seed=SEED, chains=CHAINS, draws=DRAWS, tune=WARMUP, folds=folds,
         target_accept=0.96 if original else 0.99, step_scale=0.25 if original else 0.05,
         python=platform.python_version(), platform=platform.system(), architecture=platform.machine(),
         versions={k: version(k) for k in ["pymc", "pytensor", "arviz", "numpy", "scipy"]},
     ))
-    verify(out, require_backtest=backtest)
+    verify(out, require_backtest=backtest, require_draw_flags=True)
 
 
 if __name__ == "__main__":
