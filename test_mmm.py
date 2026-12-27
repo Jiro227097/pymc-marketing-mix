@@ -4,6 +4,7 @@ import csv
 from pathlib import Path
 import shutil
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -109,6 +110,74 @@ class StudyTests(unittest.TestCase):
 
 
 class ExportTests(unittest.TestCase):
+    def test_duplicate_keys_fail_in_both_files_and_both_orders(self):
+        for left, right in [(1, 0), (0, 1)]:
+            pair = f'"divergences":{left},"divergences":{right}'
+            with self.subTest(order=pair), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "mmm.json").write_text('{"fits":[{' + pair + '}]}', encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "mmm.json duplicate field"):
+                    verify.verify(root)
+                (root / "run.json").write_text('{"folds":[{' + pair + '}]}', encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "run.json duplicate field"):
+                    verify.read_run(root, {"spendMAE": 1}, None, True)
+
+    def test_reject_invalid_metadata_before_scoring(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "run.json"
+            for body in ['{"a":1,"a":2}', r'{"a":0,"\u0061":1}', '{"schema":2.0}',
+                         '[]', '{"unknown":[NaN]}', '{"n":Infinity}', '{"x":-Infinity}',
+                         '{"p":1e500}', '{"cut":', '{"schema":9}']:
+                with self.subTest(body=body), self.assertRaises(ValueError):
+                    path.write_text(body, encoding="utf-8")
+                    verify.read_record(path)
+
+    def test_legacy_export_cannot_claim_per_draw_audit(self):
+        with self.assertRaisesRegex(ValueError, "per-draw divergence flags required"):
+            verify.verify(REFERENCE, require_draw_flags=True)
+
+    def test_flags_and_chain_order(self):
+        import xarray as xr
+
+        # The single flagged draw is deliberately off the chain boundary.
+        flags = np.zeros((4, 1000), dtype=bool)
+        flags[2, 17] = True
+        stats = xr.Dataset({"diverging": (("chain", "draw"), flags)},
+                           coords={"chain": np.arange(4), "draw": np.arange(1000)})
+        posterior = stats.stack(sample_id=("chain", "draw"))
+        values = np.arange(4000)[:, None]
+        data = SimpleNamespace(sample_stats=stats)
+        rows = fit.indexed_draws(data, posterior, values)
+        assert_array_equal(rows[2017], [2, 17, 1, 2017])
+        verify.check_draw_index(rows[:, :3], 1)
+        with self.assertRaisesRegex(ValueError, "disagrees"):
+            verify.check_draw_index(rows[:, :3], 0)
+        for column, value in [(0, 3), (1, 16), (2, .5), (2, np.nan)]:
+            broken = rows[:, :3].astype(float)
+            broken[2017, column] = value
+            with self.subTest(column=column), self.assertRaises(ValueError):
+                verify.check_draw_index(broken, 1)
+        with self.assertRaisesRegex(ValueError, "coordinates differ"):
+            fit.indexed_draws(data, posterior.isel(sample_id=slice(None, None, -1)), values)
+
+    def test_spend_hull_and_marginal_gap_are_different_checks(self):
+        spend, _ = fit.generate()
+        audited = verify.support(spend)
+        assert_array_equal(audited, fit.plan_support(spend[:130], verify.GRID))
+        assert_array_equal(audited[audited[:, 3] == 1, 0], np.arange(38, 45))
+        assert_array_equal(audited[audited[:, 4] == 1, 0], np.arange(38, 44))
+        spend[130:, 1:] = [50, 30]
+        assert_array_equal(audited, verify.support(spend))
+        with self.assertRaisesRegex(ValueError, "insufficient"):
+            verify.support(np.ones_like(spend))
+
+    def test_paired_bootstrap_respects_fold_boundaries(self):
+        constant_folds = np.tile([[-1.0], [1.0], [3.0]], (1, 26))
+        # Resampling within constant folds cannot change the overall mean.
+        assert_allclose(verify.paired_block_summary(constant_folds), [1, 1, 1, 52])
+        with self.assertRaisesRegex(ValueError, "paired errors"):
+            verify.paired_block_summary(constant_folds[:2])
+
     def test_snapshot_is_not_a_backtest(self):
         with self.assertRaisesRegex(ValueError, "backtest required"):
             verify.verify(REFERENCE, require_backtest=True)
